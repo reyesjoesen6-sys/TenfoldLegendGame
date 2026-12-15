@@ -85,7 +85,17 @@ html { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .map-tag{position:absolute;top:12px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.75);border:1px solid rgba(240,192,64,.35);border-radius:20px;padding:4px 18px;font-family:'Cinzel',serif;font-size:.78rem;color:#f0c040;letter-spacing:2px;z-index:10;}
 
 /* ── FIGHTERS ── */
-.fighters-row{position:absolute;inset:0;display:flex;align-items:flex-end;justify-content:space-between;padding:0 60px 20px;pointer-events:none;}
+.fighters-row{position:absolute;inset:0;display:flex;align-items:flex-end;justify-content:space-between;padding:0 60px 20px;pointer-events:none;transform-origin:bottom center;}
+
+/* Zoom hint — fades in on first pinch, fades out after 2s */
+#zoom-hint{
+  position:absolute;bottom:20px;left:50%;transform:translateX(-50%);
+  background:rgba(0,0,0,.7);border:1px solid rgba(240,192,64,.4);
+  border-radius:20px;padding:4px 14px;font-family:'Rajdhani',sans-serif;
+  font-size:.75rem;color:#f0c040;letter-spacing:1px;z-index:30;
+  opacity:0;transition:opacity .3s;pointer-events:none;white-space:nowrap;
+}
+#zoom-hint.show{opacity:1;}
 .fighter{position:relative;display:flex;flex-direction:column;align-items:center;}
 .fighter-sprite-wrap{position:relative;width:240px;height:300px;}
 /* Facing direction is handled per-hero in JS via facesRight flag — no static override here */
@@ -659,7 +669,7 @@ html { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
     </div>
 
     <!-- FIGHTERS -->
-    <div class="fighters-row">
+    <div class="fighters-row" id="fighters-row" style="pointer-events:all;">
       <div class="fighter player" id="fighter-player">
         <div class="fighter-sprite-wrap" id="p-wrap">
           <div class="frozen-overlay"    id="p-frozen"></div>
@@ -675,6 +685,7 @@ html { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
         </div>
       </div>
     </div>
+    <div id="zoom-hint">🔍 Pinch to zoom · Double-tap to reset</div>
   </div><!-- /arena-stage -->
 
   <!-- CONTROLS -->
@@ -1276,9 +1287,78 @@ function calcDmg(atk, def, base, crit) {
 // Cycles walk → run → sprint forward, then sprint → run → walk backward
 // Uses CSS translateX on the fighter-sprite-wrap
 
+// ── ARENA ZOOM ───────────────────────────────────────────────
+// Pinch-to-zoom on the fighters-row scales the whole fighter area.
+// arenaZoom tracks the current zoom so approach movement is reduced
+// proportionally — when heroes look close, they don't need to walk far.
+let arenaZoom = 1;
+const ZOOM_MIN = 1, ZOOM_MAX = 2.5;
+
+(function initArenaZoom() {
+  window.addEventListener('DOMContentLoaded', () => {
+    const row  = document.getElementById('fighters-row');
+    const hint = document.getElementById('zoom-hint');
+    if (!row) return;
+    row.style.transformOrigin = 'bottom center';
+    row.style.transition = 'transform 0.12s ease-out';
+
+    let lastDist = 0, pinching = false, hintTimer = null;
+
+    function showHint() {
+      if (!hint) return;
+      hint.classList.add('show');
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => hint.classList.remove('show'), 1800);
+    }
+
+    function dist(touches) {
+      const dx = touches[0].clientX - touches[1].clientX;
+      const dy = touches[0].clientY - touches[1].clientY;
+      return Math.hypot(dx, dy);
+    }
+
+    function applyZoom() {
+      row.style.transform = `scale(${arenaZoom})`;
+    }
+
+    row.addEventListener('touchstart', e => {
+      if (e.touches.length === 2) {
+        pinching = true;
+        lastDist = dist(e.touches);
+        showHint();
+      }
+    }, { passive: true });
+
+    row.addEventListener('touchmove', e => {
+      if (!pinching || e.touches.length < 2) return;
+      const d = dist(e.touches);
+      if (lastDist === 0) { lastDist = d; return; }
+      const delta = d / lastDist;
+      lastDist = d;
+      arenaZoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, arenaZoom * delta));
+      applyZoom();
+    }, { passive: true });
+
+    row.addEventListener('touchend', ev => {
+      if (ev.touches.length < 2) pinching = false;
+
+      // Double-tap to reset zoom
+      const now = Date.now();
+      if (now - (row._lastTap || 0) < 300 && ev.changedTouches.length === 1) {
+        arenaZoom = 1;
+        applyZoom();
+        showHint();
+      }
+      row._lastTap = now;
+    }, { passive: true });
+  });
+})();
+
 // Approach: walk → run → sprint toward enemy, then cast. Snappy but visible.
 // Retreat:  sprint → run → walk → idle back to starting position.
 // Timings are kept tight so there is no perceived lag before the skill fires.
+// When arenaZoom > 1 (heroes appear close), approach distance is reduced so
+// they don't walk past each other on screen.
 
 const APPROACH_STEPS = [
   { state:'walk',   x:40,  dur:160 },
@@ -1297,12 +1377,25 @@ function doApproach(who, onDone) {
   const wrapEl = $(who === 'player' ? 'p-wrap' : 'e-wrap');
   const dir    = who === 'player' ? 1 : -1;
   const sc     = parseFloat(wrapEl.dataset.baseScale) || 1;
+
+  // When zoomed in, scale down the approach travel distance.
+  // At zoom ≥ 2 heroes are visually side-by-side — skip movement entirely.
+  const moveFactor = Math.max(0, 1 - ((arenaZoom - 1) / (ZOOM_MAX - 1)));
+
+  // If heroes are already visually at combat range, skip approach animation
+  if (moveFactor <= 0.05) {
+    setSprite(who, 'sprint');
+    setTimeout(() => { onDone(); }, 60);
+    return;
+  }
+
   let idx = 0;
   function next() {
     if (idx >= APPROACH_STEPS.length) { onDone(); return; }
     const step = APPROACH_STEPS[idx++];
     setSprite(who, step.state);
-    wrapEl.style.transform = `scale(${sc}) translateX(${step.x * dir}px)`;
+    const adjX = Math.round(step.x * moveFactor);
+    wrapEl.style.transform = `scale(${sc}) translateX(${adjX * dir}px)`;
     if (step.dur > 0) setTimeout(next, step.dur);
     else onDone();
   }
@@ -1313,6 +1406,15 @@ function doRetreat(who, onDone) {
   const wrapEl = $(who === 'player' ? 'p-wrap' : 'e-wrap');
   const dir    = who === 'player' ? 1 : -1;
   const sc     = parseFloat(wrapEl.dataset.baseScale) || 1;
+  const moveFactor = Math.max(0, 1 - ((arenaZoom - 1) / (ZOOM_MAX - 1)));
+
+  if (moveFactor <= 0.05) {
+    setSprite(who, 'idle');
+    wrapEl.style.transform = `scale(${sc}) translateX(0px)`;
+    if (onDone) onDone();
+    return;
+  }
+
   let idx = 0;
   function next() {
     if (idx >= RETREAT_STEPS.length) {
@@ -1322,7 +1424,8 @@ function doRetreat(who, onDone) {
     }
     const step = RETREAT_STEPS[idx++];
     setSprite(who, step.state);
-    wrapEl.style.transform = `scale(${sc}) translateX(${step.x * dir}px)`;
+    const adjX = Math.round(step.x * moveFactor);
+    wrapEl.style.transform = `scale(${sc}) translateX(${adjX * dir}px)`;
     if (step.dur > 0) setTimeout(next, step.dur);
     else {
       wrapEl.style.transform = `scale(${sc}) translateX(0px)`;
@@ -2140,7 +2243,8 @@ async function showResult(outcome) {
   } else {
     // ── ARENA / LOSS: XP accumulation in the arena level store ──
     const arenaLvls = JSON.parse(safeLocalStorage.getItem('tenfold_arena_levels_'+user.userID)||'{}');
-    const prevArenaLv = arenaLvls[B.playerHeroId] || 1;
+    const storyLvls2 = JSON.parse(safeLocalStorage.getItem('tenfold_levels_'+user.userID)||'{}');
+    const prevArenaLv = Math.max(arenaLvls[B.playerHeroId] || 1, storyLvls2[B.playerHeroId] || 1);
     xp = (arenaLvls[B.playerHeroId+'_xp'] || 0) + pts;
     lv = prevArenaLv;
     while (xp >= lv * 100) { xp -= lv * 100; lv++; }
@@ -2598,12 +2702,11 @@ async function doRoll() {
   }
 
   // ══════════════════════════════════════════════════════════
-  // ARENA MODE — random hero enemy + random map from ALL heroes
-  // Always heroes only, never story mobs
+  // ARENA MODE — random hero vs hero, all heroes valid opponents
   // ══════════════════════════════════════════════════════════
 
-  // Enemy pool: ALL heroes except the player's chosen hero
-  // In arena mode, locked heroes are still valid opponents —
+  // Enemy pool: ALL heroes except the player's chosen hero.
+  // Locked heroes are still valid opponents in arena —
   // the lock only prevents the player from PLAYING AS them.
   const allHeroIds = Object.keys(HEROES);
   const enemyPool = allHeroIds.filter(id => id !== pId && HEROES[id]);
@@ -2615,7 +2718,7 @@ async function doRoll() {
   pCard.classList.remove('spinning');
   pCard.classList.add('settled');
 
-  // Spin enemy + map for 2.4s
+  // Spin enemy + map for 1.4s
   const DUR = 1400, t0 = Date.now();
   const ticker = setInterval(() => {
     const rE = enemyPool[Math.floor(Math.random() * enemyPool.length)];
@@ -2636,9 +2739,7 @@ async function doRoll() {
   $('roll-map').classList.remove('spinning');
 
   // Kick off preload while the settle animation plays
-  const preloadPromise = preloadBattleAssets(
-    Game.getSelectedHero() || 'aeron', rollEnemyHeroId
-  );
+  const preloadPromise = preloadBattleAssets(pId, rollEnemyHeroId);
 
   await sleep(80);
   const eCard = $('roll-enemy');
@@ -2692,12 +2793,13 @@ function startBattle() {
       }
     }
   } else {
-    // Arena mode — use the arena-specific level only.
-    // Story levels are milestone-based (can reach Lv 50) and would give
-    // massively inflated stats in PvP. Arena level starts at 1 and grows
-    // slowly via arena XP, so both sides always fight at a fair scale.
+    // Arena mode — use the higher of story level and arena level.
+    // This way a hero at story Lv 25 fights at Lv 25 in the arena,
+    // not at the separate arena XP level which starts at 1.
     const arenaLvls = JSON.parse(safeLocalStorage.getItem('tenfold_arena_levels_' + user.userID) || '{}');
-    pLv = Math.max(1, arenaLvls[rollPlayerHeroId] || 1);
+    const storyLv   = lvls[rollPlayerHeroId] || 1;
+    const arenaOnlyLv = arenaLvls[rollPlayerHeroId] || 1;
+    pLv = Math.max(1, storyLv, arenaOnlyLv);
   }
 
   // Story monsters use their fixed level from safeSessionStorage; others scale near player
